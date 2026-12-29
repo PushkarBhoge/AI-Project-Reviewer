@@ -19,15 +19,25 @@ export class AIService {
    * @param {Array} fileContents Array of { path, content } containing code content.
    */
   async analyzeProject(scanResult, parserResult, fileContents, maxRetries = 2) {
-    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
-      try {
-        logger.info(`Initializing Gemini AI analysis (Attempt ${attempt})...`);
-        const model = this.genAI.getGenerativeModel({
-          model: "gemini-2.5-flash",
-        generationConfig: {
-          responseMimeType: "application/json",
-        },
-      });
+    const primaryModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+    const modelCandidates = [...new Set([primaryModel, "gemini-2.5-flash-lite"])];
+
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const isTransientError = (msg = "") =>
+      /503|429|500|504|high demand|overloaded|unavailable|resource exhausted|rate limit/i.test(msg);
+
+    let lastError;
+
+    for (const modelName of modelCandidates) {
+      for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+        try {
+          logger.info(`Initializing Gemini AI analysis with ${modelName} (Attempt ${attempt}/${maxRetries + 1})...`);
+          const model = this.genAI.getGenerativeModel({
+            model: modelName,
+            generationConfig: {
+              responseMimeType: "application/json",
+            },
+          });
 
       // 1. Build codebase context snippet
       let codebaseContext = "";
@@ -199,16 +209,34 @@ Output Schema:
       logger.info("Gemini API call completed. Parsing response...");
 
       return this.parseReviewResponse(responseText);
-    } catch (error) {
-      if (error.message.includes("Gemini generated an invalid JSON response format") && attempt <= maxRetries) {
-        logger.warn(`JSON Parsing failed, retrying (${attempt}/${maxRetries})...`);
-        continue;
+      } catch (error) {
+        lastError = error;
+
+        if (error.message.includes("Gemini generated an invalid JSON response format") && attempt <= maxRetries) {
+          logger.warn(`JSON Parsing failed on ${modelName}, retrying (${attempt}/${maxRetries})...`);
+          continue;
+        }
+
+        if (isTransientError(error.message)) {
+          if (attempt <= maxRetries) {
+            const delayMs = 2000 * Math.pow(2, attempt - 1);
+            logger.warn(`Transient Gemini error on ${modelName} (${error.message}). Retrying in ${delayMs}ms...`);
+            await sleep(delayMs);
+            continue;
+          }
+          logger.warn(`Model ${modelName} remained unavailable after ${maxRetries + 1} attempts. Trying fallback model if available.`);
+          break;
+        }
+
+        logger.error(`Gemini AI Service Error: ${error.message}`);
+        throw new ApiError(500, `AI Analysis failed: ${error.message}`);
       }
-      logger.error(`Gemini AI Service Error: ${error.message}`);
-      throw new ApiError(500, `AI Analysis failed: ${error.message}`);
+      }
     }
+
+    logger.error(`Gemini AI Service Error (all models exhausted): ${lastError?.message}`);
+    throw new ApiError(503, `AI Analysis temporarily unavailable: ${lastError?.message}`);
   }
-}
 
   /**
    * Helper to parse AI response into structured review format.
