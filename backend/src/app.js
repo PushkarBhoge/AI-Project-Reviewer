@@ -5,6 +5,7 @@ import morgan from "morgan";
 import rateLimit from "express-rate-limit";
 
 import { env } from "./config/env.js";
+import { connectDB } from "./config/db.js";
 import { logger } from "./config/logger.js";
 import { errorHandler, notFound } from "./middlewares/error.middleware.js";
 
@@ -18,14 +19,40 @@ import { razorpayWebhook } from "./controllers/payment.controller.js";
 
 const app = express();
 
+// Trust Vercel / reverse proxy headers for express-rate-limit
+app.set("trust proxy", 1);
+
 // ─── Global Middleware ────────────────────────────
 app.use(helmet());
+
+const allowedOrigins = env.CLIENT_URL.split(",")
+  .map((o) => o.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
 app.use(
   cors({
-    origin: env.CLIENT_URL,
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      const normalized = origin.replace(/\/+$/, "");
+      if (allowedOrigins.includes(normalized)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true,
   })
 );
+
+// Ensure MongoDB connection is ready in serverless environments (skip health check)
+app.use("/api/v1", async (req, _res, next) => {
+  if (req.path === "/health") return next();
+  try {
+    await connectDB();
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
 
 // Razorpay webhook endpoint
 app.post("/api/v1/payments/webhook", express.json(), razorpayWebhook);
@@ -51,17 +78,21 @@ const limiter = rateLimit({
 });
 app.use("/api", limiter);
 
+// Root & health check (no DB required)
+app.get("/", (_req, res) => {
+  res.status(200).json({ success: true, message: "RepoLens AI API is running" });
+});
+
+app.get("/api/v1/health", (_req, res) => {
+  res.status(200).json({ success: true, message: "API is running" });
+});
+
 // ─── API Routes ───────────────────────────────────
 app.use("/api/v1/auth", authRoutes);
 app.use("/api/v1/projects", projectRoutes);
 app.use("/api/v1/reviews", reviewRoutes);
 app.use("/api/v1/sse", sseRoutes);
 app.use("/api/v1/payments", paymentRoutes);
-
-// Health check
-app.get("/api/v1/health", (_req, res) => {
-  res.status(200).json({ success: true, message: "API is running" });
-});
 
 // ─── Error Handling ───────────────────────────────
 app.use(notFound);
